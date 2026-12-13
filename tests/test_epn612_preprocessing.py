@@ -5,12 +5,14 @@ import numpy as np
 from bmiemg.data.epn612 import EMGTrial
 from bmiemg.preprocessing import (
     ALL_FEATURE_NAMES,
-    ChannelNormalizationStats,
     EMGProcessingConfig,
     expanded_feature_names,
     extract_emg_features,
-    fit_channel_normalization,
     iter_trial_windows,
+)
+from bmiemg.preprocessing.emg import (
+    ChannelNormalizationStats,
+    fit_channel_normalization,
     normalize_emg_channels,
 )
 

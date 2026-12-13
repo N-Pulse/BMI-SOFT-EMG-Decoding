@@ -2,10 +2,10 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterable, Mapping
+from collections.abc import Iterable, Iterator, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import TypeAlias
+from typing import Protocol, TypeAlias
 
 import numpy as np
 import torch
@@ -24,10 +24,18 @@ from .adaptation import (
     adapt_trial,
     board_counts_to_normalized,
 )
-from .split import MOVEMENTS, select_participant_splits
+from .split import MOVEMENTS, ParticipantSplits, select_participant_splits
 
 WindowDataset: TypeAlias = Dataset[tuple[torch.Tensor, torch.Tensor]]
 DATASET_SPLIT_NAMES = ("train", "validation", "test")
+
+
+class TrialLabel(Protocol):
+    @property
+    def trial_id(self) -> str: ...
+
+    @property
+    def gesture(self) -> str | None: ...
 
 
 class SequenceTensorDataset(Dataset):
@@ -145,13 +153,6 @@ def build_epn612_datasets(
 ) -> DatasetSplits:
     """Run participant selection, board adaptation, windowing, and splitting."""
 
-    selection = select_participant_splits(
-        config.root,
-        participant_id=config.participant_id,
-        max_participants=config.max_participants,
-        ratios=config.named_split_ratios,
-        random_seed=random_seed,
-    )
     label_to_index = {label: index for index, label in enumerate(config.class_labels)}
     windows: dict[str, list[np.ndarray]] = {name: [] for name in DATASET_SPLIT_NAMES}
     labels: dict[str, list[int]] = {name: [] for name in DATASET_SPLIT_NAMES}
@@ -159,8 +160,29 @@ def build_epn612_datasets(
         name: [] for name in DATASET_SPLIT_NAMES
     }
 
-    def add_trial(split: str, trial: EMGTrial) -> None:
-        extracted = extract_trial_windows(trial, config)
+    from .preprocessed import (
+        is_preprocessed,
+        preprocessed_windows,
+        select_preprocessed_trials,
+    )
+
+    labelled_windows: Iterable[tuple[str, str | None, list[np.ndarray]]]
+    if is_preprocessed(config.root):
+        selection, trials = select_preprocessed_trials(config, random_seed)
+        labelled_windows = (
+            (split, trial.gesture, preprocessed_windows(trial, config.windows))
+            for split, trial in trials
+        )
+    else:
+        selection = _select_trial_participants(config, random_seed)
+        labelled_windows = (
+            (split, trial.gesture, extract_trial_windows(trial, config))
+            for split, _, trial in _iter_split_trials(
+                config, selection, random_seed, DATASET_SPLIT_NAMES
+            )
+        )
+    for split, gesture, extracted in labelled_windows:
+        assert gesture is not None
         offset = len(windows[split])
         windows[split].extend(extracted)
         local_contexts = build_causal_sequence_indices(
@@ -170,43 +192,7 @@ def build_epn612_datasets(
         contexts[split].extend(
             [[offset + index for index in context] for context in local_contexts]
         )
-        labels[split].extend([label_to_index[trial.gesture]] * len(extracted))
-
-    if config.participant_id is not None:
-        participant = selection.participants[0]
-        trials = [
-            trial
-            for trial in load_user_trials(
-                participant.source_path,
-                section="trainingSamples",
-            )
-            if trial.gesture in label_to_index
-        ]
-        trial_assignments = assign_trial_splits(
-            trials,
-            ratios=dict(zip(DATASET_SPLIT_NAMES, config.split_ratios, strict=True)),
-            random_seed=random_seed,
-        )
-        for trial in trials:
-            split = trial_assignments[trial.trial_id]
-            add_trial(split, trial)
-    else:
-        participant_split_names = {
-            "train": "train",
-            "val": "validation",
-            "test": "test",
-        }
-        for participant in selection.participants:
-            split = participant_split_names[
-                selection.assignments[participant.participant_id]
-            ]
-            for trial in load_user_trials(
-                participant.source_path,
-                section="trainingSamples",
-            ):
-                if trial.gesture not in label_to_index:
-                    continue
-                add_trial(split, trial)
+        labels[split].extend([label_to_index[gesture]] * len(extracted))
 
     normalization = fit_channel_normalization(
         windows["train"],
@@ -242,8 +228,63 @@ def build_epn612_datasets(
     return result
 
 
+def iter_split_trials(
+    config: EPN612DatasetConfig,
+    *,
+    random_seed: int,
+    include: Iterable[str] = DATASET_SPLIT_NAMES,
+) -> Iterator[tuple[str, str, EMGTrial]]:
+    """Use the training split rules to yield complete labelled trials for replay."""
+    selection = _select_trial_participants(config, random_seed)
+    yield from _iter_split_trials(config, selection, random_seed, include)
+
+
+def _select_trial_participants(config: EPN612DatasetConfig, random_seed: int) -> ParticipantSplits:
+    return select_participant_splits(
+        config.root,
+        participant_id=config.participant_id,
+        max_participants=config.max_participants,
+        ratios=config.named_split_ratios,
+        random_seed=random_seed,
+    )
+
+
+def _iter_split_trials(
+    config: EPN612DatasetConfig,
+    selection: ParticipantSplits,
+    random_seed: int,
+    include: Iterable[str],
+) -> Iterator[tuple[str, str, EMGTrial]]:
+    included = set(include)
+    if config.participant_id is not None:
+        participant = selection.participants[0]
+        trials = [
+            trial
+            for trial in load_user_trials(participant.source_path, section="trainingSamples")
+            if trial.gesture in config.class_labels
+        ]
+        assignments = assign_trial_splits(
+            trials,
+            ratios=dict(zip(DATASET_SPLIT_NAMES, config.split_ratios, strict=True)),
+            random_seed=random_seed,
+        )
+        for trial in trials:
+            split = assignments[trial.trial_id]
+            if split in included:
+                yield split, participant.participant_id, trial
+        return
+
+    for participant in selection.participants:
+        split = selection.assignments[participant.participant_id]
+        split = "validation" if split == "val" else split
+        if split in included:
+            for trial in load_user_trials(participant.source_path, section="trainingSamples"):
+                if trial.gesture in config.class_labels:
+                    yield split, participant.participant_id, trial
+
+
 def assign_trial_splits(
-    trials: Iterable[EMGTrial],
+    trials: Iterable[TrialLabel],
     *,
     ratios: Mapping[str, float],
     random_seed: int,

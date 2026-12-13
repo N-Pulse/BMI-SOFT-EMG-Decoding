@@ -10,9 +10,10 @@ Nyquist frequency.
 from __future__ import annotations
 
 import csv
+import math
 from collections import defaultdict
 from collections.abc import Iterator
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from fractions import Fraction
 from pathlib import Path
 from typing import TYPE_CHECKING, TypeAlias
@@ -42,6 +43,7 @@ class BoardAdaptationConfig:
     rectify: bool = False
     notch: bool = False
     notch_hz: float = 50.0 
+    analog_filter_sampling_rate_hz: float | None = None
     
 
     def __post_init__(self) -> None:
@@ -51,14 +53,22 @@ class BoardAdaptationConfig:
             raise ValueError("ADC resolutions must be between 2 and 32 bits")
         if not 0 < self.highpass_hz < self.lowpass_hz:
             raise ValueError("Expected 0 < high-pass cutoff < low-pass cutoff")
-        if self.lowpass_hz >= self.target_sampling_rate_hz / 2:
-            raise ValueError("Low-pass cutoff must be below the target Nyquist rate")
-        if self.filter_order <= 0:
-            raise ValueError("Filter order must be positive")
+        if self.analog_filter_sampling_rate_hz is not None:
+            factor = self.analog_filter_sampling_rate_hz / self.target_sampling_rate_hz
+            if not math.isfinite(factor) or factor < 1 or not factor.is_integer():
+                raise ValueError("Analog filter sampling rate must be a multiple of the ADC sampling rate")
+        if self.lowpass_hz >= self.filter_sampling_rate_hz / 2:
+            raise ValueError("Low-pass cutoff must be below the filter Nyquist rate")
         if self.filter_order <= 0:
             raise ValueError("Filter order must be positive")
         if self.notch and not 0 < self.notch_hz < self.target_sampling_rate_hz / 2:          
             raise ValueError("notch_hz must be between 0 and the target Nyquist rate")       
+    @property
+    def filter_sampling_rate_hz(self) -> float:
+        if self.analog_filter_sampling_rate_hz is None:
+            return self.target_sampling_rate_hz
+        return self.analog_filter_sampling_rate_hz
+
     @property
     def resampling_ratio(self) -> tuple[int, int]:
         """Return the integral polyphase up/down sampling factors."""
@@ -127,8 +137,8 @@ def mimic_board_analog_filter(
 
     The two cascaded digital Butterworth sections approximate the board's two
     first-order analogue RC stages while retaining a causal transform suitable
-    for deployment.  Processing a complete trial avoids resetting state at
-    every model window.
+    for deployment. Samples must be on the configured filter grid. Processing
+    a complete trial avoids resetting state at every model window.
     """
 
     array = np.asarray(signal, dtype=np.float32)
@@ -138,21 +148,21 @@ def mimic_board_analog_filter(
         config.filter_order,
         config.highpass_hz,
         btype="highpass",
-        fs=config.target_sampling_rate_hz,
+        fs=config.filter_sampling_rate_hz,
         output="sos",
     )
     lowpass = butter(
         config.filter_order,
         config.lowpass_hz,
         btype="lowpass",
-        fs=config.target_sampling_rate_hz,
+        fs=config.filter_sampling_rate_hz,
         output="sos",
     )
     filtered = sosfilt(highpass, array, axis=-1)
     filtered = sosfilt(lowpass, filtered, axis=-1)
     
     if config.notch:                                                                  # optional: remove mains noise
-        b, a = iirnotch(config.notch_hz, Q=30.0, fs=config.target_sampling_rate_hz)   # narrow notch at notch_hz
+        b, a = iirnotch(config.notch_hz, Q=30.0, fs=config.filter_sampling_rate_hz)   # narrow notch at notch_hz
         filtered = lfilter(b, a, filtered, axis=-1)       
 
     if config.rectify:
@@ -187,9 +197,13 @@ def adapt_emg_to_board(
     """Scale, resample, filter and quantize one EMG signal or signal batch."""
 
     normalized = normalize_signed_adc(signal, config.source_adc_bits)
-    resampled = resample_emg(normalized, config)
-    filtered = mimic_board_analog_filter(resampled, config)
-    return quantize_signed_adc(filtered, config.target_adc_bits)
+    filter_rate = config.filter_sampling_rate_hz
+    working_config = replace(config, target_sampling_rate_hz=filter_rate)
+    resampled = resample_emg(normalized, working_config)
+    filtered = mimic_board_analog_filter(resampled, working_config)
+    # Sample the simulated analogue output on the ADC grid before quantization.
+    factor = int(filter_rate / config.target_sampling_rate_hz)
+    return quantize_signed_adc(filtered[..., ::factor], config.target_adc_bits)
 
 
 def adapt_trial(

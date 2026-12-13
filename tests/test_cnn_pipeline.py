@@ -83,7 +83,7 @@ def test_tcnn_temporal_receptive_field_covers_roughly_50_to_100_ms():
 
 
 def test_single_participant_keeps_every_trials_windows_in_one_split(monkeypatch):
-    import epn612.dataset as dataset_module
+    import scripts.epn612.dataset as dataset_module
 
     source = ParticipantSource(
         participant_id="trainingJSON:user1",
@@ -233,7 +233,9 @@ def test_cli_overrides_preserve_the_rest_of_the_typed_config():
     assert config.model_name == "CNNtest"
     assert config.output_directory == Path("models")
     assert config.model.n_filters == (32, 32, 64, 64)
-    assert checkpoint_path(config, 12) == Path("models/CNNtest_12users_100mswindow.pt")
+    assert checkpoint_path(config, 12) == Path(
+        "models/CNNtest_12users_100mswindow_raw_no-notch.pt"
+    )
 
 
 def test_epoch_runner_handles_training_and_evaluation():

@@ -1,4 +1,5 @@
 import json
+from dataclasses import replace
 
 import numpy as np
 
@@ -34,6 +35,17 @@ def test_board_adaptation_scales_resamples_filters_and_quantizes():
     assert adapted.max() <= 2047
     normalized = board_counts_to_normalized(adapted, 12)
     assert np.max(np.abs(normalized)) <= 1
+
+
+def test_1khz_samples_the_same_simulated_analog_output_as_the_2khz_adc():
+    source = np.random.default_rng(42).integers(-128, 128, (8, 37), dtype=np.int8)
+    baseline = BoardAdaptationConfig()
+    at_1khz = replace(
+        baseline, target_sampling_rate_hz=1000, analog_filter_sampling_rate_hz=2000
+    )
+    at_2khz = adapt_emg_to_board(source, baseline)
+
+    np.testing.assert_array_equal(adapt_emg_to_board(source, at_1khz), at_2khz[:, ::2])
 
 
 def test_source_normalization_preserves_signed_fractional_scale():
